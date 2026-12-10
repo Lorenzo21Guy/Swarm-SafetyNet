@@ -5,9 +5,9 @@ generate_paper_figures.py — Publication-Ready Graph Suite for Swarm-SafetyNet
 Course: CSCI 6960 — Security and Privacy in Machine Learning (Fall 2026)
 Author: Lorenzo Carta (cartal@rpi.edu, RCS ID: cartal)
 
-Generates 6 high-resolution publication figures (`.png` at 300 DPI and `.pdf`
+Generates high-resolution publication figures (`.png` at 300 DPI and `.pdf`
 for LaTeX `\includegraphics`), loading empirical JSON outputs from disk when
-available and falling back to logged constants only when JSON files are absent:
+available and using embedded summary constants for legacy figures otherwise:
 
 1. `fig1_phase1_learning_curves.{png,pdf}`
 2. `fig2_rq1_decentralization_paradox_comparison.{png,pdf}`
@@ -15,6 +15,7 @@ available and falling back to logged constants only when JSON files are absent:
 4. `fig4_actual_vs_predicted_analysis.{png,pdf}`
 5. `fig5_rq2_transferability_and_jitter_curves.{png,pdf}`
 6. `fig6_bandwidth_and_topology_comparison.{png,pdf}`
+7. `fig_phase5_feature_squeezing_curves.{png,pdf,jpg}` when Phase 5 metrics exist
 """
 
 from __future__ import annotations
@@ -326,7 +327,9 @@ def _save_fig(fig: plt.Figure, out_dir: Path, stem: str, saved_list: List[str]) 
 # Figure 1: Phase 1 Learning Curves (Loss, Accuracy, and Final Test vs. Gate)
 # =============================================================================
 
-def plot_fig1_learning_curves(out_dir: Path, saved_list: List[str]) -> None:
+def plot_fig1_learning_curves(
+    out_dir: Path, saved_list: List[str], logged: Dict[str, Dict]
+) -> None:
     fig, axes = plt.subplots(1, 3, figsize=(14.2, 4.1))
 
     ax = axes[0]
@@ -371,7 +374,16 @@ def plot_fig1_learning_curves(out_dir: Path, saved_list: List[str]) -> None:
     keys_order = ["resnet20_cifar10", "vgg16_bn_cifar10", "resnet20_svhn", "vgg16_bn_svhn"]
     tr_accs = [PHASE1_CURVES[k]["train_acc"][-1] for k in keys_order]
     te_accs = [PHASE2_METRICS[k]["clean_acc"] for k in keys_order]
-    p4_eff_accs = [PHASE4_SYSTEMS[k]["m5_eff_acc"] for k in keys_order]
+    p4_eff_accs = []
+    for key in keys_order:
+        comparison = (
+            logged["phase4"].get(key, {})
+            .get("five_system_and_medoid_comparison_N20_alpha01", {})
+            .get("swarm_safetynet_medoid_ablation", {})
+        )
+        p4_eff_accs.append(
+            float(comparison.get("m_med_5", {}).get("Q_4", {}).get("mean_effective_clean_accuracy_pct", np.nan))
+        )
 
     x = np.arange(len(tags))
     w = 0.25
@@ -408,104 +420,140 @@ def plot_fig1_learning_curves(out_dir: Path, saved_list: List[str]) -> None:
 # Figure 2: RQ1 Comparison Graph (The Decentralization Paradox)
 # =============================================================================
 
-def _extract_gossip_alpha_frrs(
-    p4_json: Dict, fallback_alpha01: float, fallback_iid: float
-) -> List[float]:
+def _extract_gossip_alpha_frrs(p4_json: Dict) -> List[float]:
     sweep = p4_json.get("alpha_skew_sweep_with_gossip", {})
     vals: List[float] = []
     for ak in ALPHA_KEYS:
         entry = sweep.get(ak, {}).get("Q_4", {})
-        if "mean_isolated_clean_frr_pct" in entry:
-            vals.append(float(entry["mean_isolated_clean_frr_pct"]))
-        elif ak == "inf_iid":
-            vals.append(fallback_iid)
-        else:
-            vals.append(fallback_alpha01)
+        value = entry.get("mean_isolated_clean_frr_pct")
+        vals.append(float(value) if value is not None else np.nan)
     return vals
 
 
 def plot_fig2_rq1_decentralization_paradox(
     out_dir: Path, saved_list: List[str], logged: Dict[str, Dict]
 ) -> None:
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.4, 4.4))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.2, 5.2))
 
     x_pos = np.arange(len(ALPHAS_LABELS))
+    alpha_series = []
     for key, d in PHASE1_CURVES.items():
-        mp = MIDPOINT_ALPHA_SWEEP[key]
-        ax1.errorbar(
-            x_pos,
-            mp["frr_mean"],
-            yerr=mp["frr_std"],
-            label=f"Isolated: {d['label']}",
-            color=d["color"],
-            linestyle=d["ls"],
-            marker=d["marker"],
-            linewidth=1.9,
-            capsize=3,
+        sweep = logged["midpoint"].get(key, {}).get("alpha_sweep_N20_RegimeA", {})
+        means = []
+        stds = []
+        for alpha_key in ALPHA_KEYS:
+            q4 = sweep.get(alpha_key, {}).get("Q_4", {})
+            mean = q4.get("mean_isolated_clean_frr_pct")
+            std = q4.get("std_isolated_clean_frr_pct")
+            means.append(float(mean) if mean is not None else np.nan)
+            stds.append(float(std) if std is not None else np.nan)
+        alpha_series.append((
+            f"Isolated: {d['label']}",
+            means,
+            stds,
+            d["color"],
+        ))
+    gossip_specs = [
+        ("resnet20_cifar10", "Gossip m_med=5: ResNet-20 CIFAR-10", "#117a65"),
+        ("vgg16_bn_cifar10", "Gossip m_med=5: VGG-16-BN CIFAR-10", "#1e8449"),
+    ]
+    for key, label, color in gossip_specs:
+        p4_metrics = logged["phase4"].get(key, {})
+        curve = _extract_gossip_alpha_frrs(p4_metrics)
+        # Use the same recorded alpha=0.1 medoid comparison as Table 3 so the
+        # headline point is identical to the tabulated main-run result.
+        medoid_q4 = (
+            p4_metrics.get("five_system_and_medoid_comparison_N20_alpha01", {})
+            .get("swarm_safetynet_medoid_ablation", {})
+            .get("m_med_5", {})
+            .get("Q_4", {})
+        )
+        alpha01_frr = medoid_q4.get("mean_isolated_clean_frr_pct")
+        if alpha01_frr is not None:
+            curve[1] = float(alpha01_frr)
+        alpha_series.append((label, curve, None, color))
+
+    bar_width = 0.125
+    offsets = (np.arange(len(alpha_series)) - (len(alpha_series) - 1) / 2.0) * bar_width
+    for offset, (label, values, errors, color) in zip(offsets, alpha_series):
+        ax1.bar(
+            x_pos + offset,
+            values,
+            width=bar_width,
+            yerr=errors,
+            capsize=2 if errors is not None else 0,
+            color=color,
             alpha=0.88,
+            label=label,
         )
 
-    gossip_rc_curve = _extract_gossip_alpha_frrs(
-        logged["phase4"].get("resnet20_cifar10", {}),
-        fallback_alpha01=PHASE4_SYSTEMS["resnet20_cifar10"]["m5_frr"],
-        fallback_iid=PHASE2_METRICS["resnet20_cifar10"]["clean_frr"],
+    phase2_ref = (
+        logged["phase4"].get("resnet20_cifar10", {})
+        .get("five_system_and_medoid_comparison_N20_alpha01", {})
+        .get("centralized_safetynet_phase2_ref", {})
+        .get("fgsm_linf_8by255", {})
     )
-    gossip_vc_curve = _extract_gossip_alpha_frrs(
-        logged["phase4"].get("vgg16_bn_cifar10", {}),
-        fallback_alpha01=PHASE4_SYSTEMS["vgg16_bn_cifar10"]["m5_frr"],
-        fallback_iid=PHASE2_METRICS["vgg16_bn_cifar10"]["clean_frr"],
-    )
-
-    ax1.plot(
-        x_pos,
-        gossip_rc_curve,
-        color="#117a65",
-        linewidth=2.6,
-        marker="P",
-        markersize=7,
-        label="Swarm-SafetyNet (m_med=5): ResNet-20 CIFAR-10",
-    )
-    ax1.plot(
-        x_pos,
-        gossip_vc_curve,
-        color="#1e8449",
-        linewidth=2.6,
-        linestyle="--",
-        marker="*",
-        markersize=8,
-        label="Swarm-SafetyNet (m_med=5): VGG-16-BN CIFAR-10",
-    )
-    ax1.axhline(7.22, color="#7f8c8d", linestyle=":", linewidth=1.5, label="Centralized Baseline (7.22%)")
+    centralized_frr = phase2_ref.get("clean_frr_pct")
+    if centralized_frr is not None:
+        ax1.axhline(
+            float(centralized_frr),
+            color="#7f8c8d",
+            linestyle=":",
+            linewidth=1.5,
+            label=f"Centralized ResNet-20 CIFAR-10 FRR ({float(centralized_frr):.2f}%)",
+        )
 
     ax1.set_xticks(x_pos)
     ax1.set_xticklabels(ALPHAS_LABELS)
     ax1.set_xlabel("Dirichlet Non-IID Concentration Parameter α (N = 20 Nodes)")
     ax1.set_ylabel("Clean False Rejection Rate (FRR %)")
     ax1.set_ylim(0.0, 96.0)
-    ax1.set_title("(a) The Decentralization Paradox: Isolated Spike vs. Gossip Recovery")
-    ax1.grid(True, linestyle="--", alpha=0.35)
-    ax1.legend(loc="upper right", fontsize=7.6, frameon=True)
+    ax1.set_title("(a) Clean FRR by Non-IID Level")
+    ax1.grid(True, axis="y", linestyle="--", alpha=0.35)
+    ax1.legend(loc="upper left", bbox_to_anchor=(0.0, -0.20), ncol=2, fontsize=7.2, frameon=True)
 
     tags = ["ResNet-20\nCIFAR-10", "VGG-16-BN\nCIFAR-10", "ResNet-20\nSVHN", "VGG-16-BN\nSVHN"]
     keys_order = ["resnet20_cifar10", "vgg16_bn_cifar10", "resnet20_svhn", "vgg16_bn_svhn"]
 
-    sys_central = [PHASE2_METRICS[k]["eff_clean_acc"] for k in keys_order]
-    sys_isolated = [MIDPOINT_ALPHA_SWEEP[k]["eff_acc"][1] for k in keys_order]
-    sys_maha = [PHASE4_SYSTEMS[k]["maha_eff_acc"] for k in keys_order]
-    sys_m1 = [PHASE4_SYSTEMS[k]["m1_eff_acc"] for k in keys_order]
-    sys_m10 = [PHASE4_SYSTEMS[k]["m10_eff_acc"] for k in keys_order]
+    systems = [logged["phase4"].get(key, {}) for key in keys_order]
+    system_comparisons = [
+        p4.get("five_system_and_medoid_comparison_N20_alpha01", {}) for p4 in systems
+    ]
+    sys_isolated, sys_central, sys_maha, sys_m1, sys_m5, sys_m10 = [], [], [], [], [], []
+    for key, comparison in zip(keys_order, system_comparisons):
+        midpoint_q4 = (
+            logged["midpoint"].get(key, {})
+            .get("alpha_sweep_N20_RegimeA", {})
+            .get("alpha_0.1", {})
+            .get("Q_4", {})
+        )
+        medoids = comparison.get("swarm_safetynet_medoid_ablation", {})
+        sys_isolated.append(float(midpoint_q4.get("mean_effective_clean_accuracy_pct", np.nan)))
+        sys_central.append(float(
+            comparison.get("centralized_safetynet_phase2_ref", {})
+            .get("fgsm_linf_8by255", {})
+            .get("effective_clean_accuracy_pct", np.nan)
+        ))
+        sys_maha.append(float(comparison.get("continuous_mahalanobis_gossip", {}).get("effective_clean_accuracy_pct", np.nan)))
+        sys_m1.append(float(medoids.get("centroid_only_m_med_1", {}).get("Q_4", {}).get("mean_effective_clean_accuracy_pct", np.nan)))
+        sys_m5.append(float(medoids.get("m_med_5", {}).get("Q_4", {}).get("mean_effective_clean_accuracy_pct", np.nan)))
+        sys_m10.append(float(medoids.get("m_med_10", {}).get("Q_4", {}).get("mean_effective_clean_accuracy_pct", np.nan)))
 
     x = np.arange(len(tags))
-    w = 0.16
-    ax2.bar(x - 2 * w, sys_isolated, width=w, color="#c0392b", label="Isolated Non-IID Swarm (No Gossip)")
-    ax2.bar(x - w, sys_central, width=w, color="#7f8c8d", label="Centralized IID SafetyNet Baseline")
-    ax2.bar(x, sys_maha, width=w, color="#e67e22", label="Swarm + Continuous Mahalanobis Gossip")
-    ax2.bar(x + w, sys_m1, width=w, color="#5499c7", label="Swarm-SafetyNet (Centroid, m_med=1)")
-    bars_best = ax2.bar(
-        x + 2 * w, sys_m10, width=w, color="#1e8449", label="Swarm-SafetyNet (Medoids, m_med=10)"
-    )
+    w = 0.13
+    offsets = np.arange(6) - 2.5
+    system_series = [
+        ("Isolated Non-IID (α=0.1)", sys_isolated, "#c0392b"),
+        ("Centralized SafetyNet", sys_central, "#7f8c8d"),
+        ("Cont. Mahalanobis (Pooled)", sys_maha, "#e67e22"),
+        ("Swarm-SafetyNet (m_med=1)", sys_m1, "#5499c7"),
+        ("Swarm-SafetyNet (m_med=5)", sys_m5, "#117a65"),
+        ("Swarm-SafetyNet (m_med=10)", sys_m10, "#1e8449"),
+    ]
+    for offset, (label, values, color) in zip(offsets, system_series):
+        ax2.bar(x + offset * w, values, width=w, color=color, label=label)
 
-    for bar in bars_best:
+    for bar in ax2.containers[-1]:
         h = bar.get_height()
         ax2.text(
             bar.get_x() + bar.get_width() / 2.0,
@@ -522,11 +570,11 @@ def plot_fig2_rq1_decentralization_paradox(
     ax2.set_xticklabels(tags)
     ax2.set_ylim(0.0, 102.0)
     ax2.set_ylabel("Effective Clean Test Accuracy (%)")
-    ax2.set_title("(b) Five-System Effective Clean Accuracy Comparison (α = 0.1, N = 20)")
+    ax2.set_title("(b) Effective Clean Accuracy at α = 0.1 (N = 20)")
     ax2.grid(True, axis="y", linestyle="--", alpha=0.35)
-    ax2.legend(loc="lower right", fontsize=7.8, frameon=True)
+    ax2.legend(loc="upper left", bbox_to_anchor=(0.0, -0.20), ncol=2, fontsize=7.2, frameon=True)
 
-    fig.tight_layout()
+    fig.tight_layout(rect=(0.0, 0.18, 1.0, 1.0))
     _save_fig(fig, out_dir, "fig2_rq1_decentralization_paradox_comparison", saved_list)
 
 
@@ -795,26 +843,20 @@ def plot_fig5_rq2_transferability_and_jitter(out_dir: Path, saved_list: List[str
 # =============================================================================
 
 def _extract_ring_egossip_values(
-    p4_json: Dict, fallback_peers: List[float], fallback_frr: List[float]
+    p4_json: Dict,
 ) -> tuple[List[float], List[float]]:
     ablation = p4_json.get("week6_egossip_frequency_ablation_ring", {})
     eg_order = [20, 10, 5, 1]
     peers: List[float] = []
     frrs: List[float] = []
-    for idx, eg in enumerate(eg_order):
+    for eg in eg_order:
         entry = ablation.get(f"E_gossip_{eg}", {})
         bw_q4 = entry.get("bandwidth_by_k", {}).get("Q_4", {})
         q4_m = entry.get("Q_4", {})
-        peers.append(
-            float(bw_q4["mean_distinct_peers_reached"])
-            if "mean_distinct_peers_reached" in bw_q4
-            else fallback_peers[idx]
-        )
-        frrs.append(
-            float(q4_m["mean_isolated_clean_frr_pct"])
-            if "mean_isolated_clean_frr_pct" in q4_m
-            else fallback_frr[idx]
-        )
+        peer_count = bw_q4.get("mean_distinct_peers_reached")
+        clean_frr = q4_m.get("mean_isolated_clean_frr_pct")
+        peers.append(float(peer_count) if peer_count is not None else np.nan)
+        frrs.append(float(clean_frr) if clean_frr is not None else np.nan)
     return peers, frrs
 
 
@@ -829,8 +871,28 @@ def plot_fig6_bandwidth_and_topology(
         "Medoids\n(m_med=10)",
         "Continuous\nMahalanobis",
     ]
-    bw_r20 = [0.13, 0.41, 0.73, 18.50]
-    bw_vgg = [0.90, 3.11, 5.70, 1044.00]
+
+    def _bandwidth_values(tag: str) -> List[float]:
+        comparison = (
+            logged["phase4"].get(tag, {})
+            .get("five_system_and_medoid_comparison_N20_alpha01", {})
+        )
+        medoids = comparison.get("swarm_safetynet_medoid_ablation", {})
+        medoid_keys = ["centroid_only_m_med_1", "m_med_5", "m_med_10"]
+        values = [
+            medoids.get(key, {}).get("bandwidth_by_k", {}).get("Q_4", {}).get(
+                "p2p_bandwidth_kb_per_node_per_round"
+            )
+            for key in medoid_keys
+        ]
+        maha_value = comparison.get("continuous_mahalanobis_gossip", {}).get(
+            "p2p_bandwidth_kb_per_node_per_round"
+        )
+        values.append(maha_value)
+        return [float(value) if value is not None else np.nan for value in values]
+
+    bw_r20 = _bandwidth_values("resnet20_cifar10")
+    bw_vgg = _bandwidth_values("vgg16_bn_cifar10")
 
     x = np.arange(len(protocols))
     w = 0.34
@@ -844,7 +906,7 @@ def plot_fig6_bandwidth_and_topology(
             ax1.text(
                 bar.get_x() + bar.get_width() / 2.0,
                 h * 1.18,
-                f"{h:.2f}" if h < 10 else f"{h:.0f}",
+                f"{h:.2f}" if h < 10 else (f"{h:.1f}" if h < 100 else f"{h:,.0f}"),
                 ha="center",
                 va="bottom",
                 fontsize=7.5,
@@ -861,14 +923,10 @@ def plot_fig6_bandwidth_and_topology(
 
     eg_labels = ["E=20\n(1 Hop)", "E=10\n(2 Hops)", "E=5\n(4 Hops)", "E=1\n(20 Hops)"]
     peers_reached, ring_frr_r20 = _extract_ring_egossip_values(
-        logged["phase4"].get("resnet20_cifar10", {}),
-        fallback_peers=[2.0, 4.0, 8.0, 19.0],
-        fallback_frr=[6.85, 5.75, 5.18, 4.95],
+        logged["phase4"].get("resnet20_cifar10", {})
     )
     _, ring_frr_vgg = _extract_ring_egossip_values(
-        logged["phase4"].get("vgg16_bn_cifar10", {}),
-        fallback_peers=[2.0, 4.0, 8.0, 19.0],
-        fallback_frr=[6.12, 5.10, 4.55, 4.38],
+        logged["phase4"].get("vgg16_bn_cifar10", {})
     )
 
     x_e = np.arange(len(eg_labels))
@@ -905,19 +963,22 @@ def plot_fig6_bandwidth_and_topology(
         h = bar.get_height()
         ax2.text(
             bar.get_x() + bar.get_width() / 2.0,
-            h + 0.4,
+            h + 0.55,
             f"{int(round(h))} peers",
             ha="center",
             va="bottom",
             fontsize=8.0,
             color="#1b4f72",
             fontweight="bold",
+            bbox={"facecolor": "white", "edgecolor": "none", "alpha": 0.85, "pad": 1.0},
         )
 
     ax2.set_xticks(x_e)
     ax2.set_xticklabels(eg_labels)
     ax2.set_ylim(0, 23)
-    ax2_twin.set_ylim(0.0, 12.0)
+    all_ring_frr = [value for value in ring_frr_r20 + ring_frr_vgg if np.isfinite(value)]
+    ring_frr_max = max(all_ring_frr, default=0.0)
+    ax2_twin.set_ylim(0.0, max(50.0, np.ceil((ring_frr_max + 2.0) / 5.0) * 5.0))
     ax2.set_xlabel("Gossip Interval E_gossip on 20-Node Ring Topology (d = 2)")
     ax2.set_ylabel("Distinct Peer Manifolds Reached", color="#1b4f72")
     ax2_twin.set_ylabel("Swarm-SafetyNet Clean FRR (%)", color="#922b21")
@@ -932,6 +993,81 @@ def plot_fig6_bandwidth_and_topology(
     _save_fig(fig, out_dir, "fig6_bandwidth_and_topology_comparison", saved_list)
 
 
+def plot_feature_squeezing_results(
+    out_dir: Path,
+    saved_list: List[str],
+    checkpoints_dir: Optional[Path],
+) -> None:
+    """Plot measured Phase 5 feature-squeezing metrics without imputed values."""
+    if checkpoints_dir is None:
+        return
+
+    squeeze_levels = ["none", "bit6", "bit5", "bit4", "med3", "joint"]
+    benchmarks = [
+        ("resnet20_cifar10", "ResNet-20 / CIFAR-10", "#1f618d", "o"),
+        ("resnet20_svhn", "ResNet-20 / SVHN", "#28b463", "s"),
+        ("vgg16_bn_cifar10", "VGG-16-BN / CIFAR-10", "#c0392b", "^"),
+        ("vgg16_bn_svhn", "VGG-16-BN / SVHN", "#8e44ad", "D"),
+    ]
+    metrics_by_tag: Dict[str, Dict] = {}
+    for tag, _, _, _ in benchmarks:
+        metrics = _load_json_if_exists(
+            checkpoints_dir / "phase5" / f"{tag}_phase5_metrics.json"
+        )
+        sweep = metrics.get("feature_squeezing_sweep_Q4_eps8", {})
+        if sweep:
+            metrics_by_tag[tag] = sweep
+    if not metrics_by_tag:
+        return
+
+    fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.2))
+    x_pos = np.arange(len(squeeze_levels))
+    all_aurocs: List[float] = []
+
+    for tag, label, color, marker in benchmarks:
+        sweep = metrics_by_tag.get(tag)
+        if not sweep:
+            continue
+        levels = [level for level in squeeze_levels if level in sweep]
+        transfer = [float(sweep[level]["mean_conditional_cross_node_transfer_rate_pct"]) for level in levels]
+        auroc = [float(sweep[level]["mean_victim_peer_auroc"]) for level in levels]
+        frr = [float(sweep[level]["mean_victim_clean_frr_pct"]) for level in levels]
+        tdr = [float(sweep[level]["mean_victim_peer_tdr_at_5pct_fpr_pct"]) for level in levels]
+        all_aurocs.extend(auroc)
+        positions = [squeeze_levels.index(level) for level in levels]
+        axes[0].plot(positions, transfer, marker=marker, color=color, linewidth=2, label=label)
+        axes[1].plot(positions, auroc, marker=marker, color=color, linewidth=2, label=label)
+        axes[2].plot(frr, tdr, marker=marker, color=color, linewidth=2, label=label)
+
+    squeeze_labels = ["None", "6-bit", "5-bit", "4-bit", "Median 3×3", "Joint"]
+    axes[0].set_title("(a) Cross-Node Transfer (ε=8/255)")
+    axes[0].set_ylabel("Measured conditional transfer (%)")
+    axes[1].set_title("(b) Victim Peer AUROC")
+    axes[1].set_ylabel("Measured AUROC")
+    axes[2].set_title("(c) Clean FRR vs. TDR@5%FPR")
+    axes[2].set_xlabel("Measured clean FRR (%)")
+    axes[2].set_ylabel("Measured TDR@5%FPR (%)")
+    for ax in axes[:2]:
+        ax.set_xticks(x_pos)
+        ax.set_xticklabels(squeeze_labels, rotation=25, ha="right")
+    axes[0].set_ylim(0, 105)
+    axes[1].set_ylim(max(0.0, min(all_aurocs) - 0.03), 1.0)
+    axes[2].set_ylim(-2, 102)
+    for ax in axes:
+        ax.grid(True, alpha=0.3)
+    axes[2].legend(fontsize=7.5, loc="best")
+    fig.tight_layout()
+
+    output_dirs = {out_dir, checkpoints_dir / "phase5" / "figures"}
+    for destination in output_dirs:
+        destination.mkdir(parents=True, exist_ok=True)
+        for ext in ("png", "pdf", "jpg"):
+            path = destination / f"fig_phase5_feature_squeezing_curves.{ext}"
+            fig.savefig(path)
+            saved_list.append(str(path))
+    plt.close(fig)
+
+
 def generate_all_paper_figures(
     output_dir: Path, checkpoints_dir: Optional[Path] = None
 ) -> List[str]:
@@ -940,13 +1076,29 @@ def generate_all_paper_figures(
     logged = load_logged_metrics(checkpoints_dir)
     saved_files: List[str] = []
 
-    plot_fig1_learning_curves(output_dir, saved_files)
+    plot_fig1_learning_curves(output_dir, saved_files, logged)
     plot_fig2_rq1_decentralization_paradox(output_dir, saved_files, logged)
     plot_fig3_confusion_matrices(output_dir, saved_files)
     plot_fig4_actual_vs_predicted(output_dir, saved_files, logged)
     plot_fig5_rq2_transferability_and_jitter(output_dir, saved_files)
     plot_fig6_bandwidth_and_topology(output_dir, saved_files, logged)
+    plot_feature_squeezing_results(output_dir, saved_files, checkpoints_dir)
 
+    return saved_files
+
+
+def generate_consistency_figures(
+    output_dir: Path, checkpoints_dir: Optional[Path] = None
+) -> List[str]:
+    """Regenerate only figures whose plotted values are tied to the paper tables."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    setup_publication_style()
+    logged = load_logged_metrics(checkpoints_dir)
+    saved_files: List[str] = []
+    plot_fig1_learning_curves(output_dir, saved_files, logged)
+    plot_fig2_rq1_decentralization_paradox(output_dir, saved_files, logged)
+    plot_fig6_bandwidth_and_topology(output_dir, saved_files, logged)
+    plot_feature_squeezing_results(output_dir, saved_files, checkpoints_dir)
     return saved_files
 
 
@@ -966,6 +1118,11 @@ def parse_args() -> argparse.Namespace:
         default="./checkpoints",
         help="Directory containing midpoint/ and phase4/ JSON metric files.",
     )
+    parser.add_argument(
+        "--only-consistency-figures",
+        action="store_true",
+        help="Regenerate only the corrected Midpoint/Phase 4/feature-squeezing figures.",
+    )
     return parser.parse_args()
 
 
@@ -973,7 +1130,10 @@ def main() -> None:
     args = parse_args()
     out_dir = Path(args.output_dir)
     ckpt_dir = Path(args.checkpoints_dir) if args.checkpoints_dir else None
-    saved = generate_all_paper_figures(out_dir, checkpoints_dir=ckpt_dir)
+    if args.only_consistency_figures:
+        saved = generate_consistency_figures(out_dir, checkpoints_dir=ckpt_dir)
+    else:
+        saved = generate_all_paper_figures(out_dir, checkpoints_dir=ckpt_dir)
     print(f"[Paper Figures] Successfully generated {len(saved)} files in {out_dir}:")
     for p in saved:
         print(f"  - {p}")
