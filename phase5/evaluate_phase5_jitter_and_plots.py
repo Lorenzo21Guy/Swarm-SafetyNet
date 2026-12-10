@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """
-phase5/evaluate_phase5_jitter_and_plots.py — Phase 5 Threshold-Jitter Hardening & Report Compiler
-=================================================================================================
+phase5/evaluate_phase5_jitter_and_plots.py — Phase 5 Feature-Squeezing Hardening & Report Compiler
+==================================================================================================
 Course: CSCI 6960 — Security and Privacy in Machine Learning (Fall 2026)
 Author: Lorenzo Carta (cartal@rpi.edu, RCS ID: cartal)
 
 Executes Week 7 (Phase 5) deliverables:
-1. Threshold-Jitter Defense Sweeps Against Cross-Node Type II Transferability:
-   - Sweeps relative per-node threshold jitter sigma_t in {0.0, 0.02, 0.05, 0.08, 0.12, 0.20}
-     across Swarm-SafetyNet peers loaded from Phase 4 (N=20, alpha=0.1, m_med=5) for Q_4.
-   - At each sigma_t, every peer (both compromised source node u and victim peers v != u)
-     applies its own privately jittered quantization thresholds t^{(i)} and calibrates its
-     RBF-SVM to the same target Clean FRR as centralized SafetyNet.
-   - Evaluates Clean FRR (%), Effective Clean Accuracy (%), Conditional & Unconditional
+1. Feature-Squeezing Fusion Defense Sweeps Against Cross-Node Type II Transferability:
+   - Crafts Type II-Local BPDA perturbations (eps in {8/255, 4/255}, T=80) on compromised
+     source peers (N=20 Clique, 8 evaluated peers, 3 sources, alpha=0.1, m_med=5, Q_4).
+   - Evaluates 6 victim-side input-space feature-squeezing levels fused with each peer's
+     Swarm-SafetyNet RBF-SVM via max(z_SVM(x), z_FS(x)):
+       none, bit6, bit5, bit4, med3 (3x3 spatial median), joint (4-bit + 3x3 median).
+   - Standardizes both anomaly scores and calibrates the fused threshold strictly on held-out
+     clean validation data to match the centralized target FRR.
+   - Reports Clean FRR (%), Effective Clean Accuracy (%), Conditional & Unconditional
      Cross-Node Type II-Local Transferability (u -> v), Victim Peer TDR@5%FPR (%),
      Victim Peer AUROC, and Victim End-to-End Robust Accuracy (%).
 2. Publication-Ready Plot & Table Compilation (`--mode compile_report_assets`).
@@ -33,24 +35,29 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import numpy as np
 import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from sklearn.metrics import roc_auc_score
 from torch.utils.data import DataLoader
 
+from attacks_type2_bpda import bpda_pgd_attack_single_detector
 from datasets import build_dataloaders, set_global_seed
 from models import build_backbone
 from safetynet_core import SafetyNetFeaturePipeline
 from safetynet_svm import PerClassRBFSVM
-from attacks_type2_bpda import bpda_pgd_attack_single_detector
-from threshold_jitter_defense import (
-    clone_and_adapt_svm_for_jitter,
-    compile_phase5_figures_and_tables,
-    evaluate_jittered_cross_node_transfer,
-    generate_jittered_node_thresholds,
-)
+from threshold_jitter_defense import compile_phase5_figures_and_tables
+
+
+SQUEEZE_LEVELS: Tuple[str, ...] = ("none", "bit6", "bit5", "bit4", "med3", "joint")
 
 
 def _log(msg: str) -> None:
     print(msg, flush=True)
 
+
+# =============================================================================
+# 1. Checkpoint Loading & Feature Extraction Helpers (exported for Phase 5)
+# =============================================================================
 
 def load_phase1_and_phase4_state(
     phase1_ckpt_path: Path,
@@ -174,6 +181,224 @@ def extract_raw_phi_preds_ratios(
     }
 
 
+# =============================================================================
+# 2. Feature Squeezing Transforms & Fused Anomaly Scoring
+# =============================================================================
+
+@torch.no_grad()
+def forward_probs(
+    model: nn.Module,
+    x: torch.Tensor,
+    device: torch.device,
+    batch_size: int = 128,
+) -> torch.Tensor:
+    probs_l = []
+    for i in range(0, x.size(0), batch_size):
+        b = x[i : i + batch_size].to(device)
+        probs_l.append(F.softmax(model(b), dim=1).cpu())
+    return torch.cat(probs_l, dim=0)
+
+
+def bit_depth_squeeze(x: torch.Tensor, x_min: float, x_max: float, bits: int) -> torch.Tensor:
+    """Quantizes normalized tensor values to `bits` discrete levels across [x_min, x_max]."""
+    levels = float((1 << bits) - 1)
+    span = max(x_max - x_min, 1e-6)
+    scaled = ((x - x_min) / span).clamp(0.0, 1.0)
+    q = torch.round(scaled * levels) / levels
+    return q * span + x_min
+
+
+def median_filter_3x3(x: torch.Tensor) -> torch.Tensor:
+    """Fast 3x3 spatial median filter in pure PyTorch."""
+    b, c, h, w = x.shape
+    x_pad = F.pad(x, (1, 1, 1, 1), mode="reflect")
+    patches = x_pad.unfold(2, 3, 1).unfold(3, 3, 1)  # (B, C, H, W, 3, 3)
+    patches = patches.contiguous().view(b, c, h, w, 9)
+    return patches.median(dim=-1).values
+
+
+def compute_all_fs_discrepancies(
+    model: nn.Module,
+    x: torch.Tensor,
+    x_min: float,
+    x_max: float,
+    device: torch.device,
+    batch_size: int = 128,
+) -> Dict[str, np.ndarray]:
+    """
+    Computes L1 softmax discrepancy D_FS(x) = max_{s in S} ||p(x) - p(s(x))||_1
+    for all 6 squeeze levels in a single pass.
+    """
+    p_raw = forward_probs(model, x, device, batch_size=batch_size)
+    p_bit6 = forward_probs(model, bit_depth_squeeze(x, x_min, x_max, bits=6), device, batch_size=batch_size)
+    p_bit5 = forward_probs(model, bit_depth_squeeze(x, x_min, x_max, bits=5), device, batch_size=batch_size)
+    p_bit4 = forward_probs(model, bit_depth_squeeze(x, x_min, x_max, bits=4), device, batch_size=batch_size)
+    p_med3 = forward_probs(model, median_filter_3x3(x), device, batch_size=batch_size)
+
+    d_bit6 = (p_raw - p_bit6).abs().sum(dim=1).numpy().astype(np.float64)
+    d_bit5 = (p_raw - p_bit5).abs().sum(dim=1).numpy().astype(np.float64)
+    d_bit4 = (p_raw - p_bit4).abs().sum(dim=1).numpy().astype(np.float64)
+    d_med3 = (p_raw - p_med3).abs().sum(dim=1).numpy().astype(np.float64)
+
+    return {
+        "none": np.zeros(x.size(0), dtype=np.float64),
+        "bit6": d_bit6,
+        "bit5": d_bit5,
+        "bit4": d_bit4,
+        "med3": d_med3,
+        "joint": np.maximum(d_bit4, d_med3),
+    }
+
+
+def score_svm_anomaly(
+    svm: PerClassRBFSVM,
+    phi: torch.Tensor,
+    preds: torch.Tensor,
+    ratios: torch.Tensor,
+    thresholds_q4: torch.Tensor,
+    tau_r: float = 0.25,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Returns (anomaly_scores, accepted_mask) for a Phase 4 PerClassRBFSVM.
+    Higher anomaly_score = more anomalous.
+    """
+    q_codes = (phi.unsqueeze(1) >= thresholds_q4.unsqueeze(0)).float().sum(dim=1)
+    eff_tau_r = float(getattr(svm, "calibrated_tau_r", tau_r))
+    scores_np = np.zeros(phi.size(0), dtype=np.float64)
+    accepted = np.zeros(phi.size(0), dtype=bool)
+
+    for c in range(svm.num_classes):
+        idx = torch.where(preds == c)[0]
+        if idx.numel() == 0:
+            continue
+        q_c = q_codes[idx]
+        params_c = svm.torch_params[c]
+        tau_c = float(params_c.threshold)
+        idx_np = idx.numpy()
+
+        if hasattr(svm, "decision_function_torch"):
+            s_c = (
+                svm.decision_function_torch(
+                    q_c, torch.full((idx.numel(),), c, dtype=torch.long)
+                )
+                .detach()
+                .cpu()
+                .numpy()
+            )
+        elif hasattr(svm, "models") and c in svm.models:
+            s_c = svm.models[c].decision_function(q_c.numpy())
+        else:
+            s_c = np.full(idx.numel(), float(params_c.intercept) - 1.0, dtype=np.float64)
+
+        scores_np[idx_np] = tau_c - s_c
+        accepted[idx_np] = (s_c >= tau_c) & (ratios[idx].numpy() < eff_tau_r)
+
+    gate_rej = ratios.numpy() >= eff_tau_r
+    scores_np[gate_rej] += 5.0
+    return scores_np, accepted
+
+
+def calibrate_fused_detector(
+    svm_val: np.ndarray,
+    fs_val: np.ndarray,
+    squeeze_level: str,
+    target_frr: float,
+) -> Dict[str, float]:
+    """
+    Standardizes SVM anomaly margin and D_FS(x) on clean validation data,
+    combines them via max(z_SVM, z_FS), and calibrates threshold tau to match target_frr.
+    """
+    mu_svm = float(np.mean(svm_val))
+    sd_svm = float(max(np.std(svm_val), 1e-6))
+    z_svm_val = (svm_val - mu_svm) / sd_svm
+
+    if squeeze_level == "none":
+        mu_fs, sd_fs = 0.0, 1.0
+        fused_val = z_svm_val
+    else:
+        mu_fs = float(np.mean(fs_val))
+        sd_fs = float(max(np.std(fs_val), 1e-6))
+        z_fs_val = (fs_val - mu_fs) / sd_fs
+        fused_val = np.maximum(z_svm_val, z_fs_val)
+
+    q = float(np.clip(1.0 - target_frr, 0.5, 0.999))
+    tau = float(np.quantile(fused_val, q))
+    return {
+        "mu_svm": mu_svm,
+        "sd_svm": sd_svm,
+        "mu_fs": mu_fs,
+        "sd_fs": sd_fs,
+        "tau": tau,
+    }
+
+
+def apply_fused_detector(
+    svm_scores: np.ndarray,
+    fs_scores: np.ndarray,
+    squeeze_level: str,
+    calib: Dict[str, float],
+) -> np.ndarray:
+    z_svm = (svm_scores - calib["mu_svm"]) / calib["sd_svm"]
+    if squeeze_level == "none":
+        return z_svm
+    z_fs = (fs_scores - calib["mu_fs"]) / calib["sd_fs"]
+    return np.maximum(z_svm, z_fs)
+
+
+def evaluate_victim_metrics(
+    clean_scores: np.ndarray,
+    adv_scores: np.ndarray,
+    tau: float,
+    clean_correct_mask: np.ndarray,
+    adv_fooled_clf_mask: np.ndarray,
+    source_evaded_mask: np.ndarray,
+) -> Dict[str, float]:
+    """Evaluates a single victim peer against clean and source-crafted BPDA inputs."""
+    clean_corr_scores = clean_scores[clean_correct_mask]
+    clean_frr = float(np.mean(clean_corr_scores > tau)) if clean_corr_scores.size else 0.0
+    clean_acc = float(np.mean(clean_correct_mask))
+    eff_clean_acc = clean_acc * (1.0 - clean_frr)
+
+    adv_accepted = adv_scores <= tau
+    uncond_evasion = float(np.mean(adv_fooled_clf_mask & adv_accepted))
+    e2e_rob = 1.0 - uncond_evasion
+
+    src_idx = np.where(source_evaded_mask)[0]
+    if src_idx.size > 0:
+        adv_sub_scores = adv_scores[src_idx]
+        cond_transfer = float(np.mean(adv_fooled_clf_mask[src_idx] & (adv_sub_scores <= tau)))
+    else:
+        adv_sub_scores = adv_scores
+        cond_transfer = 0.0
+
+    if clean_corr_scores.size > 0 and adv_sub_scores.size > 0:
+        y_bin = np.concatenate([np.zeros(clean_corr_scores.size), np.ones(adv_sub_scores.size)])
+        s_all = np.concatenate([clean_corr_scores, adv_sub_scores])
+        try:
+            auroc = float(roc_auc_score(y_bin, s_all))
+        except ValueError:
+            auroc = 0.5
+        tau_5 = float(np.quantile(clean_corr_scores, 0.95))
+        tdr_5 = float(np.mean(adv_sub_scores > tau_5))
+    else:
+        auroc = 0.5
+        tdr_5 = 0.0
+
+    return {
+        "clean_frr_pct": clean_frr * 100.0,
+        "effective_clean_accuracy_pct": eff_clean_acc * 100.0,
+        "conditional_transfer_pct": cond_transfer * 100.0,
+        "unconditional_evasion_pct": uncond_evasion * 100.0,
+        "tdr_at_5pct_fpr_pct": tdr_5 * 100.0,
+        "auroc": auroc,
+        "e2e_robust_accuracy_pct": e2e_rob * 100.0,
+    }
+
+
+# =============================================================================
+# 3. Main Phase 5 Feature-Squeezing Evaluation
+# =============================================================================
+
 def run_phase5_evaluation(
     dataset: str,
     arch: str,
@@ -189,8 +414,8 @@ def run_phase5_evaluation(
     seed: int = 42,
 ) -> Dict:
     """
-    Executes the Phase 5 Threshold-Jitter Hardening evaluation across
-    sigma_t in {0.00, 0.02, 0.05, 0.08, 0.12, 0.20}.
+    Executes the Phase 5 Feature-Squeezing Fusion evaluation across
+    squeeze_level in {none, bit6, bit5, bit4, med3, joint} for eps in {8/255, 4/255}.
     """
     set_global_seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -202,9 +427,7 @@ def run_phase5_evaluation(
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    _log(
-        f"[Phase 5] Loading Phase 1 & Phase 4 Swarm-SafetyNet checkpoints for {tag} on {device}..."
-    )
+    _log(f"[Phase 5] Loading Phase 1 & Phase 4 Swarm-SafetyNet checkpoints for {tag} on {device}...")
     start_t = time.time()
     pipeline, base_svms_by_k, _, ckpt_target_frr = load_phase1_and_phase4_state(
         p1_ckpt, p4_ckpt, mp_ckpt, arch=arch, device=device
@@ -225,145 +448,181 @@ def run_phase5_evaluation(
         test_loader, val_samples=1200, eval_samples=max_eval_samples
     )
 
-    _log(f"[Phase 5] Extracting validation features ({x_val.size(0)} samples)...")
+    _log(f"[Phase 5] Extracting validation ({x_val.size(0)}) and eval ({x_eval.size(0)}) features...")
     val_raw = extract_raw_phi_preds_ratios(pipeline, x_val, batch_size=128)
     val_corr_mask = val_raw["preds"].eq(y_val)
+    x_val_corr = x_val[val_corr_mask]
     val_phi_corr = val_raw["phi"][val_corr_mask]
     val_preds_corr = val_raw["preds"][val_corr_mask]
     val_ratios_corr = val_raw["ratios"][val_corr_mask]
+
+    eval_raw = extract_raw_phi_preds_ratios(pipeline, x_eval, batch_size=128)
+    clean_correct_mask = eval_raw["preds"].eq(y_eval).numpy()
+
+    x_min = float(x_val_corr.min().item())
+    x_max = float(x_val_corr.max().item())
+
+    # Precompute clean Feature-Squeezing discrepancies once for val and eval
+    fs_val_by_level = compute_all_fs_discrepancies(
+        pipeline.model, x_val_corr, x_min, x_max, device
+    )
+    fs_clean_eval_by_level = compute_all_fs_discrepancies(
+        pipeline.model, x_eval, x_min, x_max, device
+    )
 
     all_node_ids = sorted(base_svms_by_k[4].keys())
     num_nodes = len(all_node_ids)
     source_nodes = all_node_ids[: min(num_source_nodes, num_nodes)]
     base_thresh_q4 = pipeline.quantizers[4].thresholds.detach().cpu().clone()
-
     pgd_batch_size = 64 if arch.lower().startswith("vgg") else 128
 
-    sigma_grid = [0.00, 0.02, 0.05, 0.08, 0.12, 0.20]
-    jitter_sweep_eps8: Dict[str, Dict] = {}
-    jitter_sweep_eps4: Dict[str, Dict] = {}
+    # Precompute clean SVM scores & calibrated fused thresholds for every peer and squeeze level
+    svm_val_by_node: Dict[int, np.ndarray] = {}
+    svm_clean_eval_by_node: Dict[int, np.ndarray] = {}
+    calib_by_node_level: Dict[int, Dict[str, Dict[str, float]]] = {}
+    fused_clean_by_node_level: Dict[int, Dict[str, np.ndarray]] = {}
 
-    for s_idx, sigma_t in enumerate(sigma_grid, start=1):
-        s_key = f"sigma_{sigma_t:.2f}"
-        step_t0 = time.time()
-        _log(
-            f"[Phase 5] [{s_idx}/{len(sigma_grid)}] sigma_t={sigma_t:.2f} ({tag}, "
-            f"target_frr={base_target_frr*100:.2f}%, {len(source_nodes)} sources, T={pgd_steps})..."
+    for nid in all_node_ids:
+        svm_n = base_svms_by_k[4][nid]
+        s_val, _ = score_svm_anomaly(
+            svm_n, val_phi_corr, val_preds_corr, val_ratios_corr, base_thresh_q4
         )
-
-        jittered_thresh_map = generate_jittered_node_thresholds(
-            base_thresh_q4,
-            num_nodes=max(all_node_ids) + 1,
-            sigma_t=sigma_t,
-            seed=seed + 700,
+        s_eval, _ = score_svm_anomaly(
+            svm_n, eval_raw["phi"], eval_raw["preds"], eval_raw["ratios"], base_thresh_q4
         )
-        jittered_svms: Dict[int, PerClassRBFSVM] = {}
-        for nid in all_node_ids:
-            t_nid = jittered_thresh_map[nid]
-            q_val_nid = (val_phi_corr.unsqueeze(1) >= t_nid.unsqueeze(0)).float().sum(dim=1)
-            jittered_svms[nid] = clone_and_adapt_svm_for_jitter(
-                base_svms_by_k[4][nid],
-                sigma_t=sigma_t,
-                val_q_clean_jittered=q_val_nid,
-                val_preds_clean=val_preds_corr,
-                val_ratios_clean=val_ratios_corr,
-                base_target_frr=base_target_frr,
+        svm_val_by_node[nid] = s_val
+        svm_clean_eval_by_node[nid] = s_eval
+        calib_by_node_level[nid] = {}
+        fused_clean_by_node_level[nid] = {}
+        for lvl in SQUEEZE_LEVELS:
+            cal = calibrate_fused_detector(s_val, fs_val_by_level[lvl], lvl, base_target_frr)
+            calib_by_node_level[nid][lvl] = cal
+            fused_clean_by_node_level[nid][lvl] = apply_fused_detector(
+                s_eval, fs_clean_eval_by_level[lvl], lvl, cal
             )
 
-        for eps_int, eps_val, target_dict in [
-            (8, 8.0 / 255.0, jitter_sweep_eps8),
-            (4, 4.0 / 255.0, jitter_sweep_eps4),
-        ]:
-            src_reports = []
-            for sid in source_nodes:
-                src_thresh_u = jittered_thresh_map[sid]
-                src_svm_u = jittered_svms[sid]
+    # Craft BPDA attacks once per (eps, source_node) and evaluate all 6 squeeze levels
+    sweeps_by_eps: Dict[int, Dict[str, Dict]] = {8: {}, 4: {}}
 
-                adv_l, norm_l = [], []
-                for i in range(0, x_eval.size(0), pgd_batch_size):
-                    bx = x_eval[i : i + pgd_batch_size]
-                    by = y_eval[i : i + pgd_batch_size]
-                    adv_b, n_b = bpda_pgd_attack_single_detector(
-                        pipeline=pipeline,
-                        svm=src_svm_u,
-                        images_norm=bx,
-                        true_labels=by,
-                        dataset=dataset,
-                        k=4,
-                        eps=eps_val,
-                        tau=10.0,
-                        num_steps=pgd_steps,
-                        quant_thresholds_override=src_thresh_u,
-                        seed=seed + sid + i,
-                    )
-                    adv_l.append(adv_b.cpu())
-                    norm_l.append(n_b.cpu())
-
-                x_adv_u = torch.cat(adv_l, dim=0)
-                norm_u = float(torch.cat(norm_l, dim=0).mean().item())
-
-                rep = evaluate_jittered_cross_node_transfer(
-                    pipeline=pipeline,
-                    source_node_id=sid,
-                    source_svm=src_svm_u,
-                    source_thresholds=src_thresh_u,
-                    victim_svms=jittered_svms,
-                    victim_thresholds=jittered_thresh_map,
-                    x_clean=x_eval,
-                    x_adv_from_source=x_adv_u,
-                    y_true=y_eval,
-                    mean_norm=norm_u,
-                    sigma_t=sigma_t,
-                    k=4,
-                )
-                src_reports.append(rep)
-
-            v_frrs = [r["mean_peer_victim_metrics"]["clean_frr_pct"] for r in src_reports]
-            v_eff_accs = [
-                r["mean_peer_victim_metrics"]["effective_clean_accuracy_pct"]
-                for r in src_reports
-            ]
-            v_tdrs = [
-                r["mean_peer_victim_metrics"]["tdr_at_5pct_fpr_pct"] for r in src_reports
-            ]
-            v_aurocs = [r["mean_peer_victim_metrics"]["auroc"] for r in src_reports]
-            v_e2es = [
-                r["mean_peer_victim_metrics"]["end_to_end_robust_accuracy_pct"]
-                for r in src_reports
-            ]
-            cond_trans = [
-                r["conditional_cross_node_transfer_rate_pct"] for r in src_reports
-            ]
-            uncond_trans = [
-                r["unconditional_cross_node_evasion_rate_pct"] for r in src_reports
-            ]
-            code_mismatch = [r["mean_cross_node_code_mismatch_l1"] for r in src_reports]
-
-            target_dict[s_key] = {
-                "sigma_t": sigma_t,
-                "mean_victim_clean_frr_pct": round(float(np.mean(v_frrs)), 2),
-                "mean_victim_effective_clean_accuracy_pct": round(float(np.mean(v_eff_accs)), 2),
-                "mean_conditional_cross_node_transfer_rate_pct": round(float(np.mean(cond_trans)), 2),
-                "std_conditional_cross_node_transfer_rate_pct": round(float(np.std(cond_trans)), 2),
-                "mean_unconditional_cross_node_evasion_rate_pct": round(float(np.mean(uncond_trans)), 2),
-                "mean_victim_peer_tdr_at_5pct_fpr_pct": round(float(np.mean(v_tdrs)), 2),
-                "mean_victim_peer_auroc": round(float(np.mean(v_aurocs)), 4),
-                "mean_victim_peer_e2e_robust_accuracy_pct": round(float(np.mean(v_e2es)), 2),
-                "mean_cross_node_code_mismatch_l1": round(float(np.mean(code_mismatch)), 4),
-                "per_source_breakdown": src_reports,
-            }
-
-        e8 = jitter_sweep_eps8[s_key]
-        e4 = jitter_sweep_eps4[s_key]
+    for eps_int in (8, 4):
+        eps_val = float(eps_int) / 255.0
         _log(
-            f"  -> Done sigma_t={sigma_t:.2f} in {time.time() - step_t0:.1f}s | "
-            f"eps=8/255: FRR={e8['mean_victim_clean_frr_pct']:.2f}%, "
-            f"Transfer={e8['mean_conditional_cross_node_transfer_rate_pct']:.2f}%, "
-            f"TDR@5%={e8['mean_victim_peer_tdr_at_5pct_fpr_pct']:.2f}%, "
-            f"AUROC={e8['mean_victim_peer_auroc']:.4f} | "
-            f"eps=4/255: Transfer={e4['mean_conditional_cross_node_transfer_rate_pct']:.2f}%, "
-            f"AUROC={e4['mean_victim_peer_auroc']:.4f}"
+            f"[Phase 5] Crafting Type II-Local BPDA attacks (eps={eps_int}/255, "
+            f"T={pgd_steps}, {len(source_nodes)} sources, {num_nodes} peers)..."
         )
+
+        crafted_sources = []
+        for sid in source_nodes:
+            t_src = time.time()
+            src_svm = base_svms_by_k[4][sid]
+            adv_l = []
+            for i in range(0, x_eval.size(0), pgd_batch_size):
+                bx = x_eval[i : i + pgd_batch_size]
+                by = y_eval[i : i + pgd_batch_size]
+                adv_b, _ = bpda_pgd_attack_single_detector(
+                    pipeline=pipeline,
+                    svm=src_svm,
+                    images_norm=bx,
+                    true_labels=by,
+                    dataset=dataset,
+                    k=4,
+                    eps=eps_val,
+                    tau=10.0,
+                    num_steps=pgd_steps,
+                    quant_thresholds_override=base_thresh_q4,
+                    seed=seed + sid + i,
+                )
+                adv_l.append(adv_b.cpu())
+            x_adv = torch.cat(adv_l, dim=0)
+            adv_raw = extract_raw_phi_preds_ratios(pipeline, x_adv, batch_size=128)
+            _, src_accepted = score_svm_anomaly(
+                src_svm, adv_raw["phi"], adv_raw["preds"], adv_raw["ratios"], base_thresh_q4
+            )
+            fooled_clf = adv_raw["preds"].ne(y_eval).numpy()
+            src_evaded = fooled_clf & src_accepted
+            fs_adv_by_level = compute_all_fs_discrepancies(
+                pipeline.model, x_adv, x_min, x_max, device
+            )
+            # Precompute victim SVM scores for all v != sid
+            victim_svm_scores = {
+                vid: score_svm_anomaly(
+                    base_svms_by_k[4][vid],
+                    adv_raw["phi"],
+                    adv_raw["preds"],
+                    adv_raw["ratios"],
+                    base_thresh_q4,
+                )[0]
+                for vid in all_node_ids
+                if vid != sid
+            }
+            _log(
+                f"  -> eps={eps_int}/255 Source {sid}: crafted in {time.time() - t_src:.1f}s | "
+                f"source evasion = {src_evaded.mean() * 100.0:.2f}%"
+            )
+            crafted_sources.append({
+                "sid": sid,
+                "fooled_clf": fooled_clf,
+                "src_evaded": src_evaded,
+                "fs_adv_by_level": fs_adv_by_level,
+                "victim_svm_scores": victim_svm_scores,
+            })
+
+        # Evaluate each squeeze level across all (source, victim != source) pairs
+        for lvl in SQUEEZE_LEVELS:
+            src_frrs, src_effs, src_conds, src_unconds = [], [], [], []
+            src_tdrs, src_aurocs, src_e2es = [], [], []
+
+            for item in crafted_sources:
+                sid = item["sid"]
+                victim_ids = [vid for vid in all_node_ids if vid != sid]
+                per_victim = []
+                for vid in victim_ids:
+                    cal = calib_by_node_level[vid][lvl]
+                    fused_adv = apply_fused_detector(
+                        item["victim_svm_scores"][vid],
+                        item["fs_adv_by_level"][lvl],
+                        lvl,
+                        cal,
+                    )
+                    m = evaluate_victim_metrics(
+                        clean_scores=fused_clean_by_node_level[vid][lvl],
+                        adv_scores=fused_adv,
+                        tau=cal["tau"],
+                        clean_correct_mask=clean_correct_mask,
+                        adv_fooled_clf_mask=item["fooled_clf"],
+                        source_evaded_mask=item["src_evaded"],
+                    )
+                    per_victim.append(m)
+
+                src_frrs.append(float(np.mean([v["clean_frr_pct"] for v in per_victim])))
+                src_effs.append(float(np.mean([v["effective_clean_accuracy_pct"] for v in per_victim])))
+                src_conds.append(float(np.mean([v["conditional_transfer_pct"] for v in per_victim])))
+                src_unconds.append(float(np.mean([v["unconditional_evasion_pct"] for v in per_victim])))
+                src_tdrs.append(float(np.mean([v["tdr_at_5pct_fpr_pct"] for v in per_victim])))
+                src_aurocs.append(float(np.mean([v["auroc"] for v in per_victim])))
+                src_e2es.append(float(np.mean([v["e2e_robust_accuracy_pct"] for v in per_victim])))
+
+            entry = {
+                "squeeze_level": lvl,
+                "mean_victim_clean_frr_pct": round(float(np.mean(src_frrs)), 2),
+                "mean_victim_effective_clean_accuracy_pct": round(float(np.mean(src_effs)), 2),
+                "mean_conditional_cross_node_transfer_rate_pct": round(float(np.mean(src_conds)), 2),
+                "std_conditional_cross_node_transfer_rate_pct": round(float(np.std(src_conds)), 2),
+                "mean_unconditional_cross_node_evasion_rate_pct": round(float(np.mean(src_unconds)), 2),
+                "mean_victim_peer_tdr_at_5pct_fpr_pct": round(float(np.mean(src_tdrs)), 2),
+                "mean_victim_peer_auroc": round(float(np.mean(src_aurocs)), 4),
+                "mean_victim_peer_e2e_robust_accuracy_pct": round(float(np.mean(src_e2es)), 2),
+            }
+            sweeps_by_eps[eps_int][lvl] = entry
+            _log(
+                f"  [eps={eps_int}/255 | {lvl:<5}] "
+                f"FRR={entry['mean_victim_clean_frr_pct']:.2f}% | "
+                f"EffAcc={entry['mean_victim_effective_clean_accuracy_pct']:.2f}% | "
+                f"Transfer={entry['mean_conditional_cross_node_transfer_rate_pct']:.2f}% | "
+                f"TDR@5%={entry['mean_victim_peer_tdr_at_5pct_fpr_pct']:.2f}% | "
+                f"AUROC={entry['mean_victim_peer_auroc']:.4f} | "
+                f"E2E={entry['mean_victim_peer_e2e_robust_accuracy_pct']:.2f}%"
+            )
 
     elapsed_min = (time.time() - start_t) / 60.0
 
@@ -371,17 +630,18 @@ def run_phase5_evaluation(
         "tag": tag,
         "arch": arch,
         "dataset": dataset,
+        "defense_family": "feature_squeezing_fusion",
         "num_evaluated_nodes": num_nodes,
         "num_source_nodes": len(source_nodes),
         "target_frr_pct": round(base_target_frr * 100.0, 2),
         "pgd_steps_T": pgd_steps,
         "eval_samples": int(x_eval.size(0)),
         "runtime_minutes": round(elapsed_min, 2),
-        "threshold_jitter_sweep_Q4_eps8": jitter_sweep_eps8,
-        "threshold_jitter_sweep_Q4_eps4": jitter_sweep_eps4,
+        "feature_squeezing_sweep_Q4_eps8": sweeps_by_eps[8],
+        "feature_squeezing_sweep_Q4_eps4": sweeps_by_eps[4],
     }
 
-    ckpt_out = out_dir / f"{tag}_phase5_jitter.pt"
+    ckpt_out = out_dir / f"{tag}_phase5_feature_squeezing.pt"
     torch.save(summary, ckpt_out)
     json_out = out_dir / f"{tag}_phase5_metrics.json"
     with open(json_out, "w", encoding="utf-8") as f:
@@ -393,22 +653,29 @@ def run_phase5_evaluation(
 
 
 def run_phase5_selftest() -> Dict:
-    """Deterministic Phase 5 self-test verifying threshold jitter monotonicity."""
+    """Deterministic Phase 5 self-test verifying feature squeezing transforms and fusion calibration."""
     set_global_seed(42)
-    base_t = torch.tensor([[0.35], [0.75], [1.25]], dtype=torch.float32).repeat(1, 64)
+    x = torch.randn(4, 3, 32, 32)
+    x_min, x_max = float(x.min().item()), float(x.max().item())
 
-    for sigma_t in (0.0, 0.02, 0.05, 0.08, 0.12, 0.20):
-        t_map = generate_jittered_node_thresholds(base_t, num_nodes=10, sigma_t=sigma_t, seed=42)
-        assert len(t_map) == 10
-        for _, t_mat in t_map.items():
-            assert t_mat.shape == (3, 64)
-            assert torch.all(t_mat[0] > 0.0)
-            assert torch.all(t_mat[1] > t_mat[0])
-            assert torch.all(t_mat[2] > t_mat[1])
+    for bits in (6, 5, 4):
+        xq = bit_depth_squeeze(x, x_min, x_max, bits=bits)
+        assert xq.shape == x.shape
+        assert float(xq.min().item()) >= x_min - 1e-5
+        assert float(xq.max().item()) <= x_max + 1e-5
+
+    const_img = torch.full((2, 3, 32, 32), 0.75)
+    xm = median_filter_3x3(const_img)
+    assert xm.shape == const_img.shape
+    assert torch.allclose(xm, const_img)
+
+    rng = np.random.default_rng(42)
+    cal = calibrate_fused_detector(rng.normal(size=500), rng.uniform(size=500), "med3", 0.0722)
+    assert np.isfinite(cal["tau"]) and cal["sd_svm"] > 0.0 and cal["sd_fs"] > 0.0
 
     res = {
-        "threshold_jitter_monotonicity_verified_for_sigma": [0.0, 0.02, 0.05, 0.08, 0.12, 0.20],
-        "num_nodes_tested": 10,
+        "squeeze_levels_verified": list(SQUEEZE_LEVELS),
+        "fusion_calibration_tau": round(cal["tau"], 4),
     }
     _log("[Phase 5 Self-Test] All assertions passed successfully:")
     _log(json.dumps(res, indent=2))
@@ -417,14 +684,14 @@ def run_phase5_selftest() -> Dict:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Swarm-SafetyNet Phase 5: Threshold-Jitter Hardening & Report Plot/Table Compiler"
+        description="Swarm-SafetyNet Phase 5: Feature-Squeezing Hardening & Report Plot/Table Compiler"
     )
     parser.add_argument(
         "--mode",
         type=str,
         default="evaluate",
         choices=["evaluate", "compile_report_assets", "selftest"],
-        help="'evaluate' runs jitter sweeps; 'compile_report_assets' builds plots/tables; 'selftest' runs unit checks.",
+        help="'evaluate' runs feature-squeezing sweeps; 'compile_report_assets' builds plots/tables; 'selftest' runs unit checks.",
     )
     parser.add_argument("--dataset", type=str, default="cifar10", choices=["cifar10", "svhn"])
     parser.add_argument("--arch", type=str, default="resnet20", choices=["resnet20", "vgg16_bn"])

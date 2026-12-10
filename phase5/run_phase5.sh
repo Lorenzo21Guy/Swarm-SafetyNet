@@ -43,7 +43,7 @@ if command -v nvidia-smi &> /dev/null; then
 fi
 echo "=================================================================="
 
-# 1. Verify threshold-jitter monotonicity
+# 1. Verify feature-squeezing transforms and fusion calibration
 python3 -u phase5/evaluate_phase5_jitter_and_plots.py --mode selftest
 
 # Detect number of visible GPUs to run pairs in parallel when >=2 GPUs exist
@@ -53,7 +53,7 @@ if command -v nvidia-smi &> /dev/null; then
 fi
 
 if [ "${NUM_GPUS}" -ge 2 ]; then
-    echo "[Phase 5] Detected ${NUM_GPUS} GPUs — launching CIFAR-10 and SVHN Threshold-Jitter sweeps in parallel."
+    echo "[Phase 5] Detected ${NUM_GPUS} GPUs — launching CIFAR-10 and SVHN feature-squeezing sweeps in parallel."
 
     # Pair 1: ResNet-20 (m=64) on CIFAR-10 and SVHN
     CUDA_VISIBLE_DEVICES=0 python3 -u phase5/evaluate_phase5_jitter_and_plots.py \
@@ -87,7 +87,7 @@ if [ "${NUM_GPUS}" -ge 2 ]; then
     PID4=$!
     wait "${PID3}" "${PID4}"
 else
-    echo "[Phase 5] Running sequentially on single device."
+    echo "[Phase 5] Running feature-squeezing sweeps sequentially on one device."
     python3 -u phase5/evaluate_phase5_jitter_and_plots.py \
         --mode evaluate --dataset cifar10 --arch resnet20 --target-frr 0.0722 \
         --pgd-steps 80 --max-eval-samples 256 --num-source-nodes 3 \
@@ -113,7 +113,7 @@ else
         --midpoint-dir checkpoints/midpoint --output-dir checkpoints/phase5
 fi
 
-# 2. Compile publication-ready ROC/FRR/Transferability plots (.png/.pdf) and LaTeX/CSV tables
+# 2. Run the legacy report compiler; use generate_graphs.py for current paper figures.
 python3 -u phase5/evaluate_phase5_jitter_and_plots.py \
     --mode compile_report_assets --output-dir checkpoints/phase5
 
